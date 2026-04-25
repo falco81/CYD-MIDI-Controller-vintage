@@ -128,6 +128,7 @@ static void drawMcPatch() {
 }
 
 void drawModuleConfigMode() {
+  if (!displayEnabled) return;
   if (mcScreen == MC_RESETS) drawMcResets();
   else drawMcPatch();
 }

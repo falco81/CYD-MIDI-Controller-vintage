@@ -38,6 +38,7 @@ bool isButtonPressed(int x, int y, int w, int h) {
 }
 
 void drawRoundButton(int x, int y, int w, int h, String text, uint16_t color, bool pressed) {
+  if (!displayEnabled) return;
   uint16_t bgColor     = pressed ? color : THEME_SURFACE;
   uint16_t borderColor = color;
   uint16_t textColor   = pressed ? THEME_BG : color;
@@ -51,6 +52,7 @@ void drawRoundButton(int x, int y, int w, int h, String text, uint16_t color, bo
 }
 
 void drawHeader(String title, String subtitle) {
+  if (!displayEnabled) return;
   tft.fillRect(0, 0, 320, 45, THEME_SURFACE);
   tft.drawFastHLine(0, 45, 320, THEME_PRIMARY);
 

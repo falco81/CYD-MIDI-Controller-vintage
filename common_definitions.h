@@ -94,10 +94,24 @@ extern const int NUM_SCALES;
 extern TFT_eSPI tft;
 extern XPT2046_Touchscreen ts;
 extern BLECharacteristic *pCharacteristic;
+extern BLEServer        *pBleServer;
+extern BLEAdvertising   *pBleAdvertising;
 extern bool deviceConnected;
 extern uint16_t bleMtu;
+extern String   bleDeviceName;
+extern int      bleTxPower;
+extern bool     bleAdvActive;
 extern TouchState touch;
 extern AppMode currentMode;
+
+// UI sync: when something off-screen (CLI/HTML) changes state shown on touch
+// screen, set this flag so the main loop redraws the current mode.
+extern volatile bool uiDirty;
+
+// Display power: when false, backlight is off and all draw* functions
+// short-circuit. The device still works as a headless BLE/CLI/web sequencer.
+// Persisted in NVS namespace "disp".
+extern bool displayEnabled;
 
 void exitToMenu();
 

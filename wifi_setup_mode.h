@@ -82,6 +82,12 @@ void wifiTryAutoConnect() {
   String ssid, pwd;
   if (!loadCredentials(ssid, pwd)) return;
   WiFi.mode(WIFI_STA);
+  // CRITICAL: disable WiFi power save. With default modem-sleep, WiFi radio
+  // sleeps between DTIM intervals to share the 2.4 GHz radio with BLE.
+  // That introduces multi-hundred-ms latency on HTTP requests AND massive
+  // packet loss when BLE is also active (advertising / peripheral connected).
+  // Disabling power save costs ~30 mA but makes the web UI usable.
+  WiFi.setSleep(false);
   WiFi.begin(ssid.c_str(), pwd.c_str());
   Serial.print("WiFi auto-connect to \""); Serial.print(ssid); Serial.println("\" ...");
 }
@@ -90,6 +96,7 @@ void wifiTryAutoConnect() {
 // Drawing
 // ---------------------------------------------------------------------------
 void drawWifiSetupMode() {
+  if (!displayEnabled) return;
   switch (wifiState) {
     case WST_HOME:       drawWifiHome();       break;
     case WST_SCANNING:   drawWifiScanning();   break;
@@ -372,6 +379,7 @@ static void handleHomeTouch() {
       String ssid, pwd;
       if (loadCredentials(ssid, pwd)) {
         WiFi.mode(WIFI_STA);
+        WiFi.setSleep(false);
         WiFi.begin(ssid.c_str(), pwd.c_str());
         wifiSelectedSsid = ssid;
         connectStartedAt = millis();
@@ -601,6 +609,7 @@ static void startScan() {
 
 static void connectSelected() {
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
   WiFi.begin(wifiSelectedSsid.c_str(), pwdBuf);
   connectStartedAt = millis();
   connectError = "";

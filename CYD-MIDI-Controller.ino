@@ -35,10 +35,14 @@
 #include "module_config_mode.h"
 #include "ui_elements.h"
 #include "midi_utils.h"
+#include "ble_central.h"
 
 // WiFi setup + Web UI (require sequencer_mode.h types)
 #include "web_interface.h"
 #include "wifi_setup_mode.h"
+
+// Diagnostics: dualPrint / status / help / serial CLI / web /api/log + /api/cmd
+#include "diagnostics.h"
 
 // Hardware setup
 #define XPT2046_IRQ  36
@@ -54,14 +58,31 @@ TFT_eSPI tft = TFT_eSPI();
 
 // BLE MIDI globals
 BLECharacteristic *pCharacteristic;
+BLEServer        *pBleServer = nullptr;
+BLEAdvertising   *pBleAdvertising = nullptr;
 bool deviceConnected = false;
 uint16_t bleMtu = 23;        // negotiated later
+String bleDeviceName = "CYD MIDI";
+int    bleTxPower    = 9;    // dBm, ESP_PWR_LVL_P9 default; range -12..+9
+bool   bleAdvActive  = false;
 
 // Touch state
 TouchState touch;
 
 // App state
 AppMode currentMode = MENU;
+
+// UI dirty flag - when CLI/HTML mutate state shown on touch screen,
+// they set this to true so the main loop redraws.
+volatile bool uiDirty = false;
+
+// Display backlight state (NVS namespace "disp")
+bool displayEnabled = true;
+
+// Helper to physically power the backlight on or off
+inline void setBacklight(bool on) {
+  digitalWrite(21, on ? HIGH : LOW);
+}
 
 // Forward decls
 void drawMenu();
@@ -119,16 +140,55 @@ void setup() {
   tft.init();
   tft.setRotation(1);
   pinMode(21, OUTPUT);
-  digitalWrite(21, HIGH);  // backlight
+
+  // Load display power state from NVS (default: ON)
+  {
+    Preferences p;
+    if (p.begin("disp", true)) {
+      displayEnabled = p.getBool("on", true);
+      p.end();
+    }
+  }
+  setBacklight(displayEnabled);
+  if (!displayEnabled) {
+    tft.fillScreen(TFT_BLACK);  // make sure framebuffer is dark
+  }
 
   // BLE MIDI
-  Serial.println("Initializing BLE MIDI...");
-  BLEDevice::init("CYD MIDI");
+  // Load BLE config from NVS (falls back to defaults if missing)
+  {
+    Preferences p;
+    if (p.begin("ble", true)) {
+      bleDeviceName = p.getString("name", "CYD MIDI");
+      bleTxPower    = p.getInt("txpwr", 9);
+      p.end();
+    }
+  }
+  if (bleDeviceName.length() == 0) bleDeviceName = "CYD MIDI";
+  if (bleTxPower < -12 || bleTxPower > 9) bleTxPower = 9;
 
-  BLEServer *server = BLEDevice::createServer();
-  server->setCallbacks(new MIDIServerCallbacks());
+  dualPrint.printf("[BLE] Initializing as '%s' (TX %d dBm)...\n",
+                   bleDeviceName.c_str(), bleTxPower);
+  BLEDevice::init(bleDeviceName.c_str());
 
-  BLEService *service = server->createService(BLEUUID(SERVICE_UUID));
+  // Set TX power (mapped to ESP_PWR_LVL_*)
+  // -12 -> N12, -9 -> N9, -6 -> N6, -3 -> N3, 0 -> N0, +3 -> P3, +6 -> P6, +9 -> P9
+  esp_power_level_t pwr = ESP_PWR_LVL_P9;
+  if      (bleTxPower <= -12) pwr = ESP_PWR_LVL_N12;
+  else if (bleTxPower <=  -9) pwr = ESP_PWR_LVL_N9;
+  else if (bleTxPower <=  -6) pwr = ESP_PWR_LVL_N6;
+  else if (bleTxPower <=  -3) pwr = ESP_PWR_LVL_N3;
+  else if (bleTxPower <=   0) pwr = ESP_PWR_LVL_N0;
+  else if (bleTxPower <=   3) pwr = ESP_PWR_LVL_P3;
+  else if (bleTxPower <=   6) pwr = ESP_PWR_LVL_P6;
+  else                         pwr = ESP_PWR_LVL_P9;
+  BLEDevice::setPower(pwr, ESP_BLE_PWR_TYPE_DEFAULT);
+  BLEDevice::setPower(pwr, ESP_BLE_PWR_TYPE_ADV);
+
+  pBleServer = BLEDevice::createServer();
+  pBleServer->setCallbacks(new MIDIServerCallbacks());
+
+  BLEService *service = pBleServer->createService(BLEUUID(SERVICE_UUID));
   pCharacteristic = service->createCharacteristic(
     BLEUUID(CHARACTERISTIC_UUID),
     BLECharacteristic::PROPERTY_READ |
@@ -138,17 +198,22 @@ void setup() {
   pCharacteristic->addDescriptor(new BLE2902());
   service->start();
 
-  BLEAdvertising *advertising = server->getAdvertising();
-  advertising->addServiceUUID(service->getUUID());
+  pBleAdvertising = pBleServer->getAdvertising();
+  pBleAdvertising->addServiceUUID(service->getUUID());
   BLEAdvertisementData adData;
-  adData.setName("CYD MIDI");
+  adData.setName(bleDeviceName.c_str());
   adData.setCompleteServices(BLEUUID(SERVICE_UUID));
-  advertising->setAdvertisementData(adData);
-  advertising->setScanResponse(true);
-  advertising->setMinPreferred(0x06);
-  advertising->setMaxPreferred(0x12);
-  advertising->start();
-  Serial.println("BLE Advertising as 'CYD MIDI'");
+  pBleAdvertising->setAdvertisementData(adData);
+  pBleAdvertising->setScanResponse(true);
+  pBleAdvertising->setMinPreferred(0x06);
+  pBleAdvertising->setMaxPreferred(0x12);
+  pBleAdvertising->start();
+  bleAdvActive = true;
+  dualPrint.printf("[BLE] Advertising as '%s'\n", bleDeviceName.c_str());
+
+  // Load BLE central mode config (peripheral / central / both)
+  bleCentralLoadConfig();
+  dualPrint.printf("[BLEC] Mode: %s\n", bleModeName());
 
   // Initialize all modes
   initializeKeyboardMode();
@@ -167,14 +232,59 @@ void setup() {
   // Auto-connect WiFi if credentials saved (non-blocking)
   wifiTryAutoConnect();
 
-  drawMenu();
-  Serial.println("CYD MIDI ready.");
+  if (displayEnabled) drawMenu();
+
+  // Full boot dump - reset reason, NVS contents, all tracks, help, etc.
+  // Mirrors the boot output to both Serial and the web Log tab.
+  diagBootDump();
+  if (!displayEnabled) {
+    dualPrint.println(F("[INFO] Display is OFF (set display on  to enable)."));
+  }
 }
 
 // ----------------------- main loop ------------------------------------------
+//
+// Important: NO delay() in the main loop. We need webServer.handleClient() to
+// be called as many times per second as possible so HTTP requests don't sit
+// in TCP buffers. delay() blocks the loop entirely; even delay(10) means at
+// most 100 webServer polls per second, which is too slow for browser fetch
+// timeouts when a click triggers a sequencer redraw (~50ms) or sysex blast.
+// FreeRTOS scheduling is handled implicitly by yield() and by any blocking
+// I/O calls inside the modes themselves.
 void loop() {
   updateTouch();
-  webLoop();   // no-op when WiFi not started
+
+  // Pump the web server multiple times per loop iteration to keep TCP
+  // sockets healthy even when other code in the loop is slow.
+  webLoop();
+
+  diagSerialPoll();       // Serial console: type 'help' over USB
+  diagWifiAutoWebHook();  // Auto-start/stop web server on WiFi state change
+  bleCentralPoll();       // BLE central mode (scan/connect to remote BLE MIDI)
+
+  webLoop();  // again - costs nothing if no client is pending
+
+  // Headless mode: BLE/web/CLI/sequencer keep running, but no touch UI
+  if (!displayEnabled) {
+    if (currentMode == SEQUENCER) handleSequencerMode();
+    uiDirty = false;
+    webLoop();
+    yield();    // let WiFi/BT tasks run
+    return;
+  }
+
+  // External (CLI/HTML) mutated state shown on screen -> redraw current mode
+  if (uiDirty) {
+    uiDirty = false;
+    switch (currentMode) {
+      case MENU:             drawMenu();                break;
+      case SEQUENCER:        drawSequencerMode();       break;
+      case MODULE_CONFIG:    drawModuleConfigMode();    break;
+      case WIFI_CONFIG:      drawWifiSetupMode();       break;
+      default: break;
+    }
+    webLoop();   // after big redraw, immediately drain pending requests
+  }
 
   switch (currentMode) {
     case MENU:
@@ -194,11 +304,13 @@ void loop() {
     case WIFI_CONFIG:      handleWifiSetupMode();       break;
   }
 
-  delay(10);
+  webLoop();   // final drain before next iteration
+  yield();     // explicit yield - lets WiFi/BT tasks run
 }
 
 // ----------------------- menu ------------------------------------------------
 void drawMenu() {
+  if (!displayEnabled) return;
   tft.fillScreen(THEME_BG);
 
   // Header

@@ -39,6 +39,27 @@ classic gear: **Roland MT-32**, **Roland SC-55mk2**, **Roland SC-88 Pro** and
 **Other modes** (carried over from the original project)
 - KEYS, ZEN, DROP, RNG, XY, ARP, GRID, CHORD, LFO
 
+**Diagnostics**
+- Boot dump: on every reset the firmware prints the reset reason, full NVS contents (WiFi credentials, sequencer config, all 8 tracks, pattern step counts) and the command list to both Serial and the web log
+- **Status** tab in the web UI: live BLE/WiFi/sequencer/system snapshot
+- **Log** tab: live ring-buffer of the last ~16 kB of all firmware output (Serial + boot dump + command echoes), polled every 1 s
+- **Console** tab: type commands as if you were on the USB serial monitor, with grouped quick-action buttons (Info, Transport, SysEx, Templates, WiFi, System) that fill the input or send directly
+- **Full configuration via CLI**: every setting accessible from touchscreen is also accessible from Serial (115200 baud) or from the Console tab. Type `help` for the complete reference. Examples:
+  - `set bpm 128`, `set swing 12`, `set clock on`
+  - `set track 1 name BASS`, `set track 1 channel 2`, `set track 1 program 38`
+  - `set track 6 channel 10` (drum kit), `set track 6 mute on`
+  - `step A 1 1 on 110`, `pattern clear B`, `pattern copy A to B`
+  - `song set 1 A`, `song set 2 B`, `song reset`
+  - `sysex gs`, `sysex all`, `cc 1 7 100` (volume), `pc 1 25`, `note 1 60 100 200`
+  - `wifi scan`, `wifi connect`, `set wifi-ssid MyNet`, `set wifi-pass mypwd`, `set wifi-save`
+  - `ble status`, `ble adv on/off`, `ble disconnect`, `ble unbond`, `ble restart`, `set ble-name MyMIDI`, `set ble-tx 6`
+  - `ble scan`, `ble connect`, `ble central status`, `set ble-mode peripheral|central|both`, `set ble-target "WIDI Thru6 BT"` — choose direction of BLE connection
+  - `modules`, `patches list sc88`, `patch sc88 5 ch 1`, `patch mu2000 12 track 3`
+  - `mode seq`, `mode mods`, `mode wifi`, `mode menu` — switch the touch-screen view from CLI/web
+  - `show config`, `show tracks`, `show pattern A`, `show song`
+  - `clear seq`, `clear wifi`, `clear ble`, `clear config` (factory reset), `reboot`
+  - `set display on|off` — turn the touchscreen on or off, persisted in NVS. With display OFF the device runs **headless**: BLE MIDI, sequencer playback, web UI and Serial CLI all keep working, only the screen and touch UI are dormant. Useful when the CYD is hidden inside a rack or you want to drive everything from the browser/serial.
+
 ## Hardware
 
 - **CYD ESP32-2432S028R** — vanilla ESP32 + 320×240 ILI9341 + XPT2046 touch
@@ -142,6 +163,9 @@ to 10–20 ms (BLE + WiFi) and starts to jitter. For live performance:
 | `/api/songmode?v=0\|1`                | POST   | Toggle live/song mode                    |
 | `/api/panic`                          | POST   | All Notes Off on every channel           |
 | `/api/sysex/{gm,gm2,gs,xg,mt32,all}`  | POST   | Send the corresponding SysEx             |
+| `/api/sysinfo`                        | GET    | Full system snapshot (BLE, WiFi, sequencer, heap) |
+| `/api/log`                            | GET    | Live ring-buffer of firmware output      |
+| `/api/cmd`                            | POST   | Run a serial command (body = command), returns its output |
 
 ## Source layout
 
@@ -155,6 +179,7 @@ sequencer_mode.h          — multi-track sequencer + NVS persistence
 module_config_mode.h      — SysEx resets + patch picker
 wifi_setup_mode.h         — WiFi scan, network selection, on-screen keyboard
 web_interface.h           — HTTP server (runs once WiFi is connected)
+diagnostics.h             — boot dump, status/help/config printers, serial CLI parser, /api/sysinfo, /api/log, /api/cmd
 keyboard_mode.h           — piano keyboard mode
 arpeggiator_mode.h        — arpeggiator
 auto_chord_mode.h         — auto-chord
@@ -195,3 +220,29 @@ MT-32 Reset:  F0 41 10 16 12 7F 00 00 01 01 F7
 ## License
 
 See `LICENSE.md`.
+
+## Three interfaces, one source of truth
+
+Every parameter — track config, BPM, swing, MIDI clock, song chain, pattern
+steps, BLE name and TX power, WiFi credentials — has a single underlying
+variable. Touchscreen, Serial CLI and Web UI all read and mutate that same
+state. When you change something on one interface, the others see it:
+
+- **CLI / Web → Touchscreen**: the main loop watches a `uiDirty` flag and
+  redraws whichever screen is currently visible whenever a CLI command or
+  HTTP request mutates state. So if you type `set bpm 140` over Serial
+  while looking at the SEQ screen, the BPM number on the display updates
+  within ~10 ms.
+- **Touchscreen → CLI / Web**: the web UI polls `/api/state` every 1.5 s
+  and `/api/sysinfo` on demand, so anything you do on the touchscreen
+  (toggle a step, change a track parameter, play/stop) appears in the
+  browser within two seconds. The Serial CLI doesn't push notifications,
+  but `status`, `show config` and `show tracks` always reflect the
+  current state.
+- **CLI ↔ Web**: the web Console tab sends `/api/cmd` which calls the
+  exact same `processCommand()` parser the Serial CLI uses, so every
+  command works identically in both. The Log tab shows the same
+  `dualPrint` ring buffer that's mirrored to Serial.
+
+You can switch the touchscreen view from CLI/Web at any time with
+`mode <view>` (e.g. `mode seq`, `mode wifi`, `mode menu`).

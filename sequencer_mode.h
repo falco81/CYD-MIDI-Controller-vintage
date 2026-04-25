@@ -144,6 +144,7 @@ void recalcStepInterval() {
 // Main draw entry
 // ---------------------------------------------------------------------------
 void drawSequencerMode() {
+  if (!displayEnabled) return;
   switch (seqScreen) {
     case SEQ_MAIN:    drawMainScreen();    break;
     case SEQ_TRACK:   drawTrackScreen();   break;
@@ -173,6 +174,7 @@ void drawMainScreen() {
 }
 
 static void drawStepGrid() {
+  if (!displayEnabled) return;
   // Layout
   // - Track label column: x=0..30
   // - Step grid:          x=32..318  (286 px / 16 steps -> 17 px each + 1 gap)

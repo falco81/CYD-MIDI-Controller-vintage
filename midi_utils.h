@@ -38,40 +38,58 @@ static inline uint8_t bleMidiTimestampByte() {
   return 0x80 | (t & 0x7F);
 }
 
+// Forward decls from ble_central.h - we don't include it here to avoid
+// pulling in BLEScan everywhere, but the symbols exist when both .h are
+// compiled together in the .ino translation unit.
+extern bool bleCentralCanWrite();
+extern void bleCentralWritePacket(const uint8_t* data, size_t len);
+
+// Centralized send: route to peripheral notify, central GATT write, or both
+static inline void bleMidiSendPacket(const uint8_t* pkt, size_t len) {
+  bool sentSomewhere = false;
+  if (deviceConnected && pCharacteristic) {
+    pCharacteristic->setValue((uint8_t*)pkt, len);
+    pCharacteristic->notify();
+    sentSomewhere = true;
+  }
+  if (bleCentralCanWrite()) {
+    bleCentralWritePacket(pkt, len);
+    sentSomewhere = true;
+  }
+  (void)sentSomewhere;
+}
+
 // Send a 3-byte channel voice message (NoteOn, NoteOff, CC, PitchBend, etc.)
 void sendMidi3(uint8_t status, uint8_t d1, uint8_t d2) {
-  if (!deviceConnected || !pCharacteristic) return;
+  if (!deviceConnected && !bleCentralCanWrite()) return;
   uint8_t pkt[5];
   pkt[0] = bleMidiHeaderByte();
   pkt[1] = bleMidiTimestampByte();
   pkt[2] = status;
   pkt[3] = d1 & 0x7F;
   pkt[4] = d2 & 0x7F;
-  pCharacteristic->setValue(pkt, 5);
-  pCharacteristic->notify();
+  bleMidiSendPacket(pkt, 5);
 }
 
 // Send a 2-byte channel voice message (Program Change, Channel Pressure)
 void sendMidi2(uint8_t status, uint8_t d1) {
-  if (!deviceConnected || !pCharacteristic) return;
+  if (!deviceConnected && !bleCentralCanWrite()) return;
   uint8_t pkt[4];
   pkt[0] = bleMidiHeaderByte();
   pkt[1] = bleMidiTimestampByte();
   pkt[2] = status;
   pkt[3] = d1 & 0x7F;
-  pCharacteristic->setValue(pkt, 4);
-  pCharacteristic->notify();
+  bleMidiSendPacket(pkt, 4);
 }
 
 // Send a single-byte real-time message (Clock 0xF8, Start 0xFA, Stop 0xFC, Continue 0xFB)
 void sendMidiRT(uint8_t status) {
-  if (!deviceConnected || !pCharacteristic) return;
+  if (!deviceConnected && !bleCentralCanWrite()) return;
   uint8_t pkt[3];
   pkt[0] = bleMidiHeaderByte();
   pkt[1] = bleMidiTimestampByte();
   pkt[2] = status;
-  pCharacteristic->setValue(pkt, 3);
-  pCharacteristic->notify();
+  bleMidiSendPacket(pkt, 3);
 }
 
 // ---- Convenience wrappers ----
@@ -102,21 +120,15 @@ inline void sendBankProgram(uint8_t ch, uint8_t msb, uint8_t lsb, uint8_t pc) {
 // Splits across multiple BLE packets if needed.
 // ---------------------------------------------------------------------------
 void sendSysEx(const uint8_t *data, size_t len) {
-  if (!deviceConnected || !pCharacteristic) return;
+  if (!deviceConnected && !bleCentralCanWrite()) return;
 
   // Determine usable payload size from negotiated MTU (fallback 20)
   uint16_t maxPayload = (bleMtu > 23) ? (bleMtu - 3) : BLE_MIDI_PAYLOAD_MAX;
   if (maxPayload > 64) maxPayload = 64;  // sanity cap
 
-  // We construct logical SysEx: F0 <data...> F7
-  // Then push it into BLE packets:
-  //   First packet:     [hdr][ts][F0][bytes...]
-  //   Cont. packets:    [hdr][bytes...]
-  //   Final packet:     [hdr][...][ts][F7]   (ts MUST precede F7)
-
   uint8_t buf[80];
   size_t total = len + 2;  // include F0 and F7
-  size_t pos = 0;          // index into "logical" sysex (0=F0, 1..len=data, len+1=F7)
+  size_t pos = 0;
 
   bool first = true;
   while (pos < total) {
@@ -126,28 +138,23 @@ void sendSysEx(const uint8_t *data, size_t len) {
     if (first) {
       buf[bi++] = bleMidiTimestampByte();
       buf[bi++] = 0xF0;
-      pos = 1;  // we just emitted F0
+      pos = 1;
       first = false;
     }
 
-    // Fill data bytes until we hit final F7 or run out of room
     while (pos < total && bi < maxPayload) {
-      // Check if next logical byte is F7 (the very last)
       if (pos == total - 1) {
-        // We need timestamp + F7, ensure room for both
-        if (bi + 2 > maxPayload) break;  // start new packet for F7
+        if (bi + 2 > maxPayload) break;
         buf[bi++] = bleMidiTimestampByte();
         buf[bi++] = 0xF7;
         pos++;
       } else {
-        // Real data byte
         buf[bi++] = data[pos - 1] & 0x7F;
         pos++;
       }
     }
 
-    pCharacteristic->setValue(buf, bi);
-    pCharacteristic->notify();
+    bleMidiSendPacket(buf, bi);
     delay(2);  // give BLE stack time between chunks
   }
 }
