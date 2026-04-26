@@ -81,12 +81,20 @@ void initializeWifiSetupMode() {
 void wifiTryAutoConnect() {
   String ssid, pwd;
   if (!loadCredentials(ssid, pwd)) return;
+  // CRITICAL stability fixes:
+  // 1. persistent(false) - don't write WiFi config to NVS on every begin().
+  //    Default behaviour writes flash on EVERY connect, which blocks the
+  //    main task ~50 ms and wears out flash. We already store credentials
+  //    in our own "wifi" NVS namespace.
+  // 2. setAutoReconnect(true) - let the WiFi driver handle reconnects in
+  //    its own task. Removes the need for our 30 s manual reconnect loop
+  //    that was racing with the BLE central poll.
+  WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
-  // CRITICAL: disable WiFi power save. With default modem-sleep, WiFi radio
-  // sleeps between DTIM intervals to share the 2.4 GHz radio with BLE.
-  // That introduces multi-hundred-ms latency on HTTP requests AND massive
-  // packet loss when BLE is also active (advertising / peripheral connected).
-  // Disabling power save costs ~30 mA but makes the web UI usable.
+  WiFi.setAutoReconnect(true);
+  // Disable WiFi power save. With default modem-sleep, WiFi radio sleeps
+  // between DTIM intervals to share the 2.4 GHz radio with BLE. That adds
+  // multi-hundred-ms HTTP latency and packet loss when BLE is active.
   WiFi.setSleep(false);
   WiFi.begin(ssid.c_str(), pwd.c_str());
   Serial.print("WiFi auto-connect to \""); Serial.print(ssid); Serial.println("\" ...");

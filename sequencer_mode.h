@@ -36,6 +36,60 @@ uint8_t     songLen = 1;
 bool        songMode = false;
 uint8_t     songPos  = 0;
 
+// Per-track MIDI standard (MidiStandard enum, 0xFF = none/no reset).
+// When sequencer Play starts, for each track that has a standard set,
+// the appropriate System ON / Reset SysEx is transmitted to the module.
+uint8_t     seqTrackStandard[SEQ_TRACKS];
+// Per-track initial CC values (0xFF = don't send).
+uint8_t     seqTrackInitVolume[SEQ_TRACKS];   // CC#7
+uint8_t     seqTrackInitPan[SEQ_TRACKS];      // CC#10
+uint8_t     seqTrackInitReverb[SEQ_TRACKS];   // CC#91
+uint8_t     seqTrackInitChorus[SEQ_TRACKS];   // CC#93
+// Init SysEx blobs imported from MIDI files
+SeqInitSysEx seqSysExInit[SEQ_MAX_SYSEX];
+
+// ============================================================================
+// MIDI Player Timeline Engine
+// ============================================================================
+// In addition to the step-grid sequencer, the firmware can also play full
+// imported MIDI files with sample-accurate timing - including note-off
+// events (so notes have proper durations), tempo changes, polyphony per
+// channel, all CCs, pitch bend, program changes during playback, etc.
+//
+// Mode toggle:
+//   SEQ_MODE_STEP_GRID:   classic 8x64x4 step sequencer (manual editing)
+//   SEQ_MODE_MIDI_PLAYER: timeline-based playback of imported .mid file
+//
+// When user imports a MIDI file, both representations are populated:
+//   - Step grid gets a quantized 16th-note approximation (for visual UI)
+//   - Timeline gets the full event list with exact ticks (for playback)
+// User chooses which one drives playback via mode toggle in UI.
+// ============================================================================
+SeqPlaybackMode seqPlaybackMode = SEQ_MODE_STEP_GRID;
+
+// Timeline storage - dynamically allocated when first MIDI file is imported.
+// Pointer is nullptr if no MIDI loaded yet.
+MidiTimelineEvent* midiTimeline = nullptr;
+uint16_t           midiEventCount  = 0;
+uint16_t           midiEventCap    = 0;       // allocated capacity
+
+MidiTempoChange    midiTempos[MIDI_MAX_TEMPO_CHANGES];
+uint8_t            midiTempoCount  = 0;
+uint16_t           midiDivision    = 480;     // ticks per quarter note
+
+// Playback state for timeline mode
+uint16_t           midiPlayPos     = 0;       // index of next event to send
+uint32_t           midiPlayStartMs = 0;       // millis() when play started
+uint32_t           midiPlayBaseTickAtStart = 0;  // tick at start (usually 0)
+bool               midiPlayLoop    = true;    // loop song or stop at end?
+
+// Active notes tracker - so we can send note-off when stopping mid-song.
+// Key = (channel<<7)|note, value = last time we sent note-on.
+struct MidiActiveNote { uint8_t ch; uint8_t note; };
+#define MIDI_MAX_ACTIVE_NOTES 32
+MidiActiveNote midiActiveNotes[MIDI_MAX_ACTIVE_NOTES];
+uint8_t        midiActiveCount = 0;
+
 uint8_t     activePattern = 0;     // currently played
 uint8_t     editPattern   = 0;     // currently edited (may differ briefly)
 uint8_t     viewPage      = 0;     // 0..3 (16 steps each)
@@ -74,6 +128,7 @@ static void drawTrackScreen();
 static void drawPatternScreen();
 static void drawStepScreen();
 static void drawStepGrid();
+static void drawStepCell(int track, int step);  // single-cell repaint helper
 static void drawTransportRow();
 static void handleMainTouch();
 static void handleTrackTouch();
@@ -109,7 +164,15 @@ void initializeSequencerMode() {
     seqTracks[i].bankLSB  = 0xFF;
     seqTracks[i].program  = 0xFF;
     seqTracks[i].muted    = false;
+    // New per-track init data - all "unused" by default
+    seqTrackStandard[i]    = MSTD_NONE;
+    seqTrackInitVolume[i]  = 0xFF;
+    seqTrackInitPan[i]     = 0xFF;
+    seqTrackInitReverb[i]  = 0xFF;
+    seqTrackInitChorus[i]  = 0xFF;
   }
+  // Clear init SysEx slots
+  memset(seqSysExInit, 0, sizeof(seqSysExInit));
 
   // Clear patterns
   memset(seqPatterns, 0, sizeof(seqPatterns));
@@ -173,65 +236,73 @@ void drawMainScreen() {
   drawTransportRow();
 }
 
+// Track row colors - shared between drawStepGrid and drawStepCell
+static const uint16_t kTrackColors[SEQ_TRACKS] = {
+  THEME_ERROR, THEME_PRIMARY, THEME_ACCENT, THEME_SECONDARY,
+  THEME_WARNING, 0xF81F, 0x07E0, 0xFD00
+};
+// Layout constants
+static const int kGridX = 32;
+static const int kGridY = 50;
+static const int kCellW = 17;
+static const int kCellH = 17;
+static const int kCellSpacing = 1;
+
+// Repaint a single step cell. Used to update the playhead indicator
+// without redrawing the entire 8x16 grid every 16th note. This is critical
+// for stability: full grid redraw + BLE clock + WiFi at the same time
+// caused web lag and dropped TCP connections.
+static void drawStepCell(int track, int realStep) {
+  if (!displayEnabled) return;
+  if (track < 0 || track >= SEQ_TRACKS) return;
+  // Only paint if the step is on the currently visible page
+  int s = realStep - viewPage * 16;
+  if (s < 0 || s >= 16) return;
+
+  int y = kGridY + track * (kCellH + kCellSpacing);
+  int x = kGridX + s * (kCellW + kCellSpacing);
+
+  SeqStepCell cell = seqPatterns[editPattern][track][realStep];
+  bool active = (cell & 0x80) != 0;
+  bool current = sequencerPlaying && (realStep == currentStep);
+
+  uint16_t c;
+  if (current && active)      c = THEME_TEXT;
+  else if (current)            c = THEME_TEXT_DIM;
+  else if (active)             c = kTrackColors[track];
+  else                         c = THEME_SURFACE;
+
+  if (s % 4 == 0) {
+    tft.drawRect(x - 1, y - 1, kCellW + 2, kCellH + 2, THEME_TEXT_DIM);
+  }
+  tft.fillRect(x, y, kCellW, kCellH, c);
+  tft.drawRect(x, y, kCellW, kCellH, THEME_TEXT_DIM);
+
+  if (active) {
+    uint8_t v = cell & 0x7F;
+    if (v > 0 && v != seqTracks[track].velocity) {
+      int barH = (kCellH - 4) * v / 127;
+      tft.fillRect(x + kCellW - 3, y + kCellH - 2 - barH, 2, barH, THEME_BG);
+    }
+  }
+}
+
 static void drawStepGrid() {
   if (!displayEnabled) return;
-  // Layout
-  // - Track label column: x=0..30
-  // - Step grid:          x=32..318  (286 px / 16 steps -> 17 px each + 1 gap)
-  // - Track row height: 18 px, 8 rows -> 144 px
-  // - Y start: 50
-
-  const int gridX = 32;
-  const int gridY = 50;
-  const int cellW = 17;
-  const int cellH = 17;
-  const int spacing = 1;
-
-  uint16_t trackColors[SEQ_TRACKS] = {
-    THEME_ERROR, THEME_PRIMARY, THEME_ACCENT, THEME_SECONDARY,
-    THEME_WARNING, 0xF81F, 0x07E0, 0xFD00
-  };
-
   for (int t = 0; t < SEQ_TRACKS; t++) {
-    int y = gridY + t * (cellH + spacing);
+    int y = kGridY + t * (kCellH + kCellSpacing);
 
     // Track label (clickable -> opens track screen)
-    uint16_t lc = seqTracks[t].muted ? THEME_TEXT_DIM : trackColors[t];
-    tft.fillRect(0, y, 30, cellH, THEME_SURFACE);
-    tft.drawRect(0, y, 30, cellH, lc);
+    uint16_t lc = seqTracks[t].muted ? THEME_TEXT_DIM : kTrackColors[t];
+    tft.fillRect(0, y, 30, kCellH, THEME_SURFACE);
+    tft.drawRect(0, y, 30, kCellH, lc);
     tft.setTextColor(lc, THEME_SURFACE);
     tft.drawString(seqTracks[t].name, 2, y + 4, 1);
 
     // 16 step cells for current page
     for (int s = 0; s < 16; s++) {
       int realStep = viewPage * 16 + s;
-      int x = gridX + s * (cellW + spacing);
-
-      SeqStepCell cell = seqPatterns[editPattern][t][realStep];
-      bool active = (cell & 0x80) != 0;
-      bool current = sequencerPlaying && (realStep == currentStep);
-
-      uint16_t c;
-      if (current && active)      c = THEME_TEXT;
-      else if (current)            c = THEME_TEXT_DIM;
-      else if (active)             c = trackColors[t];
-      else                         c = THEME_SURFACE;
-
-      // Beat highlight (every 4th step)
-      if (s % 4 == 0) {
-        tft.drawRect(x - 1, y - 1, cellW + 2, cellH + 2, THEME_TEXT_DIM);
-      }
-      tft.fillRect(x, y, cellW, cellH, c);
-      tft.drawRect(x, y, cellW, cellH, THEME_TEXT_DIM);
-
-      // For active steps with non-default velocity, draw a small bar
-      if (active) {
-        uint8_t v = cell & 0x7F;
-        if (v > 0 && v != seqTracks[t].velocity) {
-          int barH = (cellH - 4) * v / 127;
-          tft.fillRect(x + cellW - 3, y + cellH - 2 - barH, 2, barH, THEME_BG);
-        }
-      }
+      drawStepCell(t, realStep);
     }
   }
 }
@@ -919,9 +990,20 @@ void updateSequencerTiming() {
   }
 
   if (now - lastStepTime >= thisStepInterval) {
+    int prevStep = (currentStep + SEQ_STEPS - 1) % SEQ_STEPS;
     playStep(currentStep);
-    currentStep = (currentStep + 1) % SEQ_STEPS;
-    lastStepTime = now;
+    int newStep = (currentStep + 1) % SEQ_STEPS;
+    int playingStep = currentStep;  // step that's currently sounding
+    currentStep = newStep;
+    // CRITICAL: preserve phase by ADDING the interval (not setting to now).
+    // If main loop got delayed (BLE scan, web request, etc) and we're more
+    // than one interval behind, just snap to now to avoid catch-up burst
+    // that would sound like rapid-fire steps.
+    lastStepTime += thisStepInterval;
+    if (now - lastStepTime > thisStepInterval * 2) {
+      // We fell more than 2 intervals behind - reset timing, accept the drift
+      lastStepTime = now;
+    }
 
     // End of pattern -> if song mode, advance chain
     if (currentStep == 0 && songMode) {
@@ -931,11 +1013,21 @@ void updateSequencerTiming() {
       if (next != 0xFF) activePattern = next;
     }
 
-    // Auto-jump page so currentStep is visible (only on main screen)
+    // Auto-jump page so current step is visible (only on main screen)
     if (seqScreen == SEQ_MAIN) {
-      uint8_t newPage = currentStep / 16;
-      if (newPage != viewPage) viewPage = newPage;
-      drawStepGrid();
+      uint8_t newPage = playingStep / 16;
+      if (newPage != viewPage) {
+        viewPage = newPage;
+        drawStepGrid();   // page change -> full redraw
+      } else {
+        // Inkrementální update: jen prev a current step po každé stope.
+        // Místo 128 fillRect operací (full redraw) jen 16. To dramaticky
+        // snižuje SPI traffic a uvolňuje rádiový čas pro WiFi/BLE.
+        for (int t = 0; t < SEQ_TRACKS; t++) {
+          drawStepCell(t, prevStep);
+          drawStepCell(t, playingStep);
+        }
+      }
     }
   }
 }
@@ -1001,29 +1093,394 @@ static void sendAllTrackPatches() {
 // ---------------------------------------------------------------------------
 #define SEQ_NVS_VERSION 1
 
+// ---------------------------------------------------------------------------
+// Standard reset SysEx blobs (sent before play if track has standard set)
+// ---------------------------------------------------------------------------
+// GM Reset:    F0 7E 7F 09 01 F7
+// GM2 On:      F0 7E 7F 09 03 F7
+// XG System:   F0 43 10 4C 00 00 7E 00 F7
+// GS Reset:    F0 41 10 42 12 40 00 7F 00 41 F7
+// MT-32 Reset: F0 41 10 16 12 7F 00 00 01 00 F7
+// ---------------------------------------------------------------------------
+static const uint8_t SYX_GM[]   = { 0xF0, 0x7E, 0x7F, 0x09, 0x01, 0xF7 };
+static const uint8_t SYX_GM2[]  = { 0xF0, 0x7E, 0x7F, 0x09, 0x03, 0xF7 };
+static const uint8_t SYX_XG[]   = { 0xF0, 0x43, 0x10, 0x4C, 0x00, 0x00, 0x7E, 0x00, 0xF7 };
+static const uint8_t SYX_GS[]   = { 0xF0, 0x41, 0x10, 0x42, 0x12, 0x40, 0x00, 0x7F, 0x00, 0x41, 0xF7 };
+static const uint8_t SYX_MT32[] = { 0xF0, 0x41, 0x10, 0x16, 0x12, 0x7F, 0x00, 0x00, 0x01, 0x00, 0xF7 };
+
+// Send SysEx pattern using sendSysEx() helper (chunks for BLE MTU)
+static void sendStdReset(uint8_t std) {
+  switch (std) {
+    case MSTD_GM:   sendSysEx(SYX_GM,   sizeof(SYX_GM));   break;
+    case MSTD_GM2:  sendSysEx(SYX_GM2,  sizeof(SYX_GM2));  break;
+    case MSTD_XG:   sendSysEx(SYX_XG,   sizeof(SYX_XG));   break;
+    case MSTD_GS:   sendSysEx(SYX_GS,   sizeof(SYX_GS));   break;
+    case MSTD_MT32: sendSysEx(SYX_MT32, sizeof(SYX_MT32)); break;
+    default: break;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Send all init MIDI data before sequencer play starts:
+//   1. Per-track standard reset SysEx (deduplicated - send each std once)
+//   2. Init SysEx blobs imported from MIDI files
+//   3. Per-track Bank MSB / Bank LSB / Program Change
+//   4. Per-track Volume / Pan / Reverb / Chorus
+// All this gets each connected module into the right state before notes start.
+// ---------------------------------------------------------------------------
+void seqSendInitMidi() {
+  Serial.println(F("[SEQ] Sending MIDI init data before play..."));
+
+  // 1. Send each requested standard reset exactly once
+  bool sentStd[5] = {false, false, false, false, false};
+  for (int t = 0; t < SEQ_TRACKS; t++) {
+    uint8_t std = seqTrackStandard[t];
+    if (std <= MSTD_MT32 && !sentStd[std]) {
+      Serial.printf("[SEQ]   Standard reset for track %d: %d\n", t+1, std);
+      sendStdReset(std);
+      sentStd[std] = true;
+      delay(40);   // give module time to process reset
+    }
+  }
+
+  // 2. Send imported SysEx blobs
+  for (int i = 0; i < SEQ_MAX_SYSEX; i++) {
+    if (seqSysExInit[i].len > 0) {
+      Serial.printf("[SEQ]   SysEx[%d]: %d bytes\n", i, seqSysExInit[i].len);
+      sendSysEx(seqSysExInit[i].data, seqSysExInit[i].len);
+      delay(20);
+    }
+  }
+
+  // 3. Per-track bank+program select
+  for (int t = 0; t < SEQ_TRACKS; t++) {
+    uint8_t ch = seqTracks[t].channel;
+    if (seqTracks[t].bankMSB != 0xFF) {
+      sendMidi3(0xB0 | (ch & 0x0F), 0x00, seqTracks[t].bankMSB);
+    }
+    if (seqTracks[t].bankLSB != 0xFF) {
+      sendMidi3(0xB0 | (ch & 0x0F), 0x20, seqTracks[t].bankLSB);
+    }
+    if (seqTracks[t].program != 0xFF) {
+      sendMidi2(0xC0 | (ch & 0x0F), seqTracks[t].program);
+    }
+    delay(5);
+  }
+
+  // 4. Per-track init CCs
+  for (int t = 0; t < SEQ_TRACKS; t++) {
+    uint8_t ch = seqTracks[t].channel;
+    if (seqTrackInitVolume[t] != 0xFF) sendMidi3(0xB0|(ch&0x0F), 7,  seqTrackInitVolume[t]);
+    if (seqTrackInitPan[t]    != 0xFF) sendMidi3(0xB0|(ch&0x0F), 10, seqTrackInitPan[t]);
+    if (seqTrackInitReverb[t] != 0xFF) sendMidi3(0xB0|(ch&0x0F), 91, seqTrackInitReverb[t]);
+    if (seqTrackInitChorus[t] != 0xFF) sendMidi3(0xB0|(ch&0x0F), 93, seqTrackInitChorus[t]);
+    delay(2);
+  }
+
+  Serial.println(F("[SEQ] Init MIDI sent."));
+}
+
+// ============================================================================
+// MIDI Player Timeline Engine - implementation
+// ============================================================================
+
+// Compute how many timeline events we can safely allocate right now
+// based on free heap. Reserves 25 KB for WiFi/BLE/web/runtime safety.
+// Returns 0 if heap is too low to allocate anything useful.
+uint16_t midiCalculateMaxEvents() {
+  uint32_t freeHeap = ESP.getFreeHeap();
+  const uint32_t SAFETY_RESERVE = 25000;   // 25 KB - WiFi+BLE+web+stacks
+  const uint32_t MIN_USEFUL = 1000;         // < 1 KB free isn't worth allocating
+  if (freeHeap <= SAFETY_RESERVE + MIN_USEFUL) return 0;
+  uint32_t avail = freeHeap - SAFETY_RESERVE;
+  uint32_t maxEvents = avail / sizeof(MidiTimelineEvent);
+  if (maxEvents > MIDI_MAX_EVENTS) maxEvents = MIDI_MAX_EVENTS;
+  return (uint16_t)maxEvents;
+}
+
+// Free any previously allocated timeline (called before re-import or by
+// a explicit "clear" UI action).
+void midiTimelineFree() {
+  if (midiTimeline) {
+    free(midiTimeline);
+    midiTimeline = nullptr;
+  }
+  midiEventCount = 0;
+  midiEventCap = 0;
+  midiTempoCount = 0;
+  midiPlayPos = 0;
+  midiActiveCount = 0;
+}
+
+// Allocate timeline storage for a known number of events. Returns true on
+// success. Frees previous allocation. Falls back to smaller alloc if heap
+// is fragmented.
+bool midiTimelineAlloc(uint16_t requestedCap) {
+  midiTimelineFree();
+  if (requestedCap == 0) return true;
+
+  // Clamp to dynamically-computed limit based on free heap
+  uint16_t maxAllowed = midiCalculateMaxEvents();
+  if (maxAllowed == 0) {
+    Serial.printf("[MIDI] Heap too low (%u B) for any timeline allocation\n",
+                  (unsigned)ESP.getFreeHeap());
+    return false;
+  }
+  if (requestedCap > maxAllowed) {
+    Serial.printf("[MIDI] Requested %u events, can only fit %u (heap=%u)\n",
+                  (unsigned)requestedCap, (unsigned)maxAllowed,
+                  (unsigned)ESP.getFreeHeap());
+    requestedCap = maxAllowed;
+  }
+
+  size_t bytes = (size_t)requestedCap * sizeof(MidiTimelineEvent);
+  Serial.printf("[MIDI] Allocating timeline: %u events = %u B (heap=%u B)\n",
+                (unsigned)requestedCap, (unsigned)bytes,
+                (unsigned)ESP.getFreeHeap());
+  midiTimeline = (MidiTimelineEvent*)malloc(bytes);
+  if (!midiTimeline) {
+    // malloc may fail if heap is fragmented even when total is enough
+    Serial.println(F("[MIDI] malloc FAILED - trying smaller alloc..."));
+    // Try half size
+    requestedCap = requestedCap / 2;
+    if (requestedCap < 100) return false;
+    bytes = (size_t)requestedCap * sizeof(MidiTimelineEvent);
+    midiTimeline = (MidiTimelineEvent*)malloc(bytes);
+    if (!midiTimeline) {
+      Serial.println(F("[MIDI] malloc FAILED again - giving up."));
+      return false;
+    }
+    Serial.printf("[MIDI] Fallback alloc OK: %u events\n", (unsigned)requestedCap);
+  }
+  midiEventCap = requestedCap;
+  midiEventCount = 0;
+  return true;
+}
+
+// Convert absolute tick to milliseconds based on tempo map. Walks the tempo
+// changes array (which is sorted by tick) and accumulates ms in each tempo
+// segment. division = ticks per quarter note, usecPerQuarter = tempo.
+// formula:  ms_in_segment = (ticksInSegment * usecPerQuarter) / (division * 1000)
+uint32_t midiTickToMs(uint32_t tick) {
+  if (midiTempoCount == 0) {
+    // No tempo changes - use 120 BPM default
+    uint32_t usec = 500000;
+    return (uint64_t)tick * usec / ((uint32_t)midiDivision * 1000ULL);
+  }
+  uint32_t accumMs = 0;
+  uint32_t prevTick = 0;
+  uint32_t curUsec = midiTempos[0].usecPerQuarter;
+  for (uint8_t i = 0; i < midiTempoCount; i++) {
+    uint32_t segEndTick = (i + 1 < midiTempoCount) ? midiTempos[i+1].tick : tick;
+    if (tick <= segEndTick) {
+      // tick falls in segment i
+      uint32_t deltaTicks = tick - midiTempos[i].tick;
+      uint64_t segMs = (uint64_t)deltaTicks * midiTempos[i].usecPerQuarter / ((uint32_t)midiDivision * 1000ULL);
+      return accumMs + (uint32_t)segMs;
+    }
+    // Walk past this segment
+    uint32_t spanTicks = segEndTick - midiTempos[i].tick;
+    uint64_t spanMs = (uint64_t)spanTicks * midiTempos[i].usecPerQuarter / ((uint32_t)midiDivision * 1000ULL);
+    accumMs += (uint32_t)spanMs;
+  }
+  return accumMs;
+}
+
+// Track an active note-on so we can send note-off when stopping
+static void midiTrackActiveNote(uint8_t ch, uint8_t note, bool on) {
+  if (on) {
+    if (midiActiveCount < MIDI_MAX_ACTIVE_NOTES) {
+      midiActiveNotes[midiActiveCount].ch = ch;
+      midiActiveNotes[midiActiveCount].note = note;
+      midiActiveCount++;
+    }
+  } else {
+    // Remove first matching entry
+    for (uint8_t i = 0; i < midiActiveCount; i++) {
+      if (midiActiveNotes[i].ch == ch && midiActiveNotes[i].note == note) {
+        // Shift down
+        for (uint8_t j = i; j + 1 < midiActiveCount; j++) midiActiveNotes[j] = midiActiveNotes[j+1];
+        midiActiveCount--;
+        return;
+      }
+    }
+  }
+}
+
+// Send all-notes-off + tracked active note-offs to silence module immediately
+static void midiPanicAllNotes() {
+  for (uint8_t i = 0; i < midiActiveCount; i++) {
+    sendMidi3(0x80 | (midiActiveNotes[i].ch & 0x0F), midiActiveNotes[i].note, 0);
+  }
+  midiActiveCount = 0;
+  // Also send "all notes off" CC123 on all 16 channels for safety
+  for (uint8_t ch = 0; ch < 16; ch++) {
+    sendMidi3(0xB0 | ch, 123, 0);
+  }
+}
+
+// Send a single timeline event to the connected MIDI peer
+static void midiSendTimelineEvent(const MidiTimelineEvent& e) {
+  if (e.flags & 1) {
+    // SysEx - data1 is index into seqSysExInit
+    uint8_t idx = e.data1;
+    if (idx < SEQ_MAX_SYSEX && seqSysExInit[idx].len > 0) {
+      sendSysEx(seqSysExInit[idx].data, seqSysExInit[idx].len);
+    }
+    return;
+  }
+  uint8_t cmd = e.status & 0xF0;
+  uint8_t ch  = e.status & 0x0F;
+  if (cmd == 0x80 || (cmd == 0x90 && e.data2 == 0)) {
+    // Note off
+    sendMidi3(0x80 | ch, e.data1, 0);
+    midiTrackActiveNote(ch, e.data1, false);
+  } else if (cmd == 0x90) {
+    // Note on
+    sendMidi3(0x90 | ch, e.data1, e.data2);
+    midiTrackActiveNote(ch, e.data1, true);
+  } else if (cmd == 0xC0 || cmd == 0xD0) {
+    sendMidi2(e.status, e.data1);
+  } else {
+    // CC, pitch bend, polyphonic aftertouch
+    sendMidi3(e.status, e.data1, e.data2);
+  }
+}
+
+// Start MIDI player playback. Sends all init MIDI, resets play state.
+void midiPlayerStart() {
+  if (midiEventCount == 0) {
+    Serial.println(F("[MIDI] No timeline loaded - cannot play."));
+    return;
+  }
+  Serial.printf("[MIDI] Starting playback: %u events, division=%u\n",
+                (unsigned)midiEventCount, (unsigned)midiDivision);
+  seqSendInitMidi();
+  midiPlayPos = 0;
+  midiPlayStartMs = millis();
+  midiPlayBaseTickAtStart = 0;
+  midiActiveCount = 0;
+}
+
+// Stop MIDI player playback - sends all note-offs.
+void midiPlayerStop() {
+  Serial.println(F("[MIDI] Stopping playback - sending all-notes-off."));
+  midiPanicAllNotes();
+  midiPlayPos = 0;
+}
+
+// Main loop driver - dispatches events whose tick has been reached.
+// Called every iteration of main Arduino loop().
+void midiPlayerLoop() {
+  if (seqPlaybackMode != SEQ_MODE_MIDI_PLAYER) return;
+  if (!sequencerPlaying) return;
+  if (midiEventCount == 0 || !midiTimeline) return;
+
+  uint32_t nowMs = millis();
+  uint32_t elapsedMs = nowMs - midiPlayStartMs;
+
+  // Find current tick by walking tempo segments. Inverse of midiTickToMs.
+  uint32_t curTick;
+  if (midiTempoCount == 0) {
+    // 120 BPM default: 500000 us/qtr
+    curTick = (uint64_t)elapsedMs * (uint32_t)midiDivision * 1000ULL / 500000ULL;
+  } else {
+    // Walk tempo segments accumulating ms until we exceed elapsedMs
+    uint32_t accumMs = 0;
+    curTick = 0;
+    for (uint8_t i = 0; i < midiTempoCount; i++) {
+      uint32_t segEndTick = (i + 1 < midiTempoCount) ? midiTempos[i+1].tick : 0xFFFFFFFF;
+      uint32_t segStartTick = midiTempos[i].tick;
+      uint32_t spanTicks = (segEndTick == 0xFFFFFFFF) ? 0xFFFFFFFF : (segEndTick - segStartTick);
+      uint64_t spanMs = (spanTicks == 0xFFFFFFFF) ? 0xFFFFFFFFFFULL
+                        : (uint64_t)spanTicks * midiTempos[i].usecPerQuarter / ((uint32_t)midiDivision * 1000ULL);
+      if (accumMs + spanMs >= elapsedMs) {
+        // Current ms falls in segment i
+        uint32_t remainingMs = elapsedMs - accumMs;
+        uint64_t deltaTicks = (uint64_t)remainingMs * (uint32_t)midiDivision * 1000ULL / midiTempos[i].usecPerQuarter;
+        curTick = segStartTick + (uint32_t)deltaTicks;
+        break;
+      }
+      accumMs += (uint32_t)spanMs;
+      curTick = segEndTick;
+    }
+  }
+
+  // Dispatch all events with tick <= curTick
+  while (midiPlayPos < midiEventCount && midiTimeline[midiPlayPos].tick <= curTick) {
+    midiSendTimelineEvent(midiTimeline[midiPlayPos]);
+    midiPlayPos++;
+  }
+
+  // End of song
+  if (midiPlayPos >= midiEventCount) {
+    if (midiPlayLoop) {
+      Serial.println(F("[MIDI] Looping song from start."));
+      midiPanicAllNotes();
+      midiPlayPos = 0;
+      midiPlayStartMs = millis();
+    } else {
+      Serial.println(F("[MIDI] Song finished - stopping."));
+      sequencerPlaying = false;
+      midiPanicAllNotes();
+    }
+  }
+}
+
 void seqSaveToNVS() {
-  if (!seqPrefs.begin("seq", false)) return;
-  seqPrefs.putUChar("ver", SEQ_NVS_VERSION);
-  seqPrefs.putBytes("tracks", seqTracks, sizeof(seqTracks));
+  if (!seqPrefs.begin("seq", false)) {
+    Serial.println(F("[SEQ] saveToNVS: failed to open NVS namespace 'seq'"));
+    return;
+  }
+  size_t totalBytes = 0;
+  size_t r;
+  r = seqPrefs.putUChar("ver", SEQ_NVS_VERSION); totalBytes += r;
+  r = seqPrefs.putBytes("tracks", seqTracks, sizeof(seqTracks)); totalBytes += r;
   for (int p = 0; p < SEQ_PATTERNS; p++) {
     char k[8];
     snprintf(k, sizeof(k), "pat%d", p);
-    seqPrefs.putBytes(k, seqPatterns[p], sizeof(seqPatterns[p]));
+    r = seqPrefs.putBytes(k, seqPatterns[p], sizeof(seqPatterns[p]));
+    totalBytes += r;
   }
-  seqPrefs.putBytes("song", songChain, sizeof(songChain));
-  seqPrefs.putUChar("songlen", songLen);
-  seqPrefs.putInt("bpm", bpm);
-  seqPrefs.putInt("swing", swing);
-  seqPrefs.putBool("clkout", sendMidiClock);
+  r = seqPrefs.putBytes("song", songChain, sizeof(songChain)); totalBytes += r;
+  r = seqPrefs.putUChar("songlen", songLen); totalBytes += r;
+  r = seqPrefs.putInt("bpm", bpm); totalBytes += r;
+  r = seqPrefs.putInt("swing", swing); totalBytes += r;
+  r = seqPrefs.putBool("clkout", sendMidiClock); totalBytes += r;
+  // New per-track init data (SEQ_NVS_VERSION 2 fields - safe to add since
+  // putBytes() with new keys doesn't break older NVS reads).
+  r = seqPrefs.putBytes("trkstd", seqTrackStandard, sizeof(seqTrackStandard)); totalBytes += r;
+  r = seqPrefs.putBytes("trkvol", seqTrackInitVolume, sizeof(seqTrackInitVolume)); totalBytes += r;
+  r = seqPrefs.putBytes("trkpan", seqTrackInitPan, sizeof(seqTrackInitPan)); totalBytes += r;
+  r = seqPrefs.putBytes("trkrev", seqTrackInitReverb, sizeof(seqTrackInitReverb)); totalBytes += r;
+  r = seqPrefs.putBytes("trkcho", seqTrackInitChorus, sizeof(seqTrackInitChorus)); totalBytes += r;
+  r = seqPrefs.putBytes("syxinit", seqSysExInit, sizeof(seqSysExInit)); totalBytes += r;
   seqPrefs.end();
+
+  // Count active steps for verification
+  int activeSteps = 0;
+  for (int p = 0; p < SEQ_PATTERNS; p++) {
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+      for (int s = 0; s < SEQ_STEPS; s++) {
+        if (seqPatterns[p][t][s] & 0x80) activeSteps++;
+      }
+    }
+  }
+  Serial.printf("[SEQ] saveToNVS: wrote %u bytes, %d active steps total, BPM=%d\n",
+                (unsigned)totalBytes, activeSteps, bpm);
 }
 
 static void seqLoadFromNVS() {
-  if (!seqPrefs.begin("seq", true)) return;
+  if (!seqPrefs.begin("seq", true)) {
+    Serial.println(F("[SEQ] loadFromNVS: NVS namespace 'seq' not found, using defaults"));
+    return;
+  }
   uint8_t ver = seqPrefs.getUChar("ver", 0);
   if (ver != SEQ_NVS_VERSION) {
     seqPrefs.end();
-    return;  // keep defaults
+    Serial.printf("[SEQ] loadFromNVS: version mismatch (NVS=%u, expected=%u). Using defaults.\n",
+                  ver, SEQ_NVS_VERSION);
+    return;
   }
   size_t got = seqPrefs.getBytes("tracks", seqTracks, sizeof(seqTracks));
   (void)got;
@@ -1039,8 +1496,27 @@ static void seqLoadFromNVS() {
   if (bpm < 40 || bpm > 240) bpm = 120;
   swing = seqPrefs.getInt("swing", 0);
   sendMidiClock = seqPrefs.getBool("clkout", false);
+  // Load new per-track init data (these keys may not exist in older NVS,
+  // in which case the defaults set by initializeSequencerMode() persist).
+  if (seqPrefs.isKey("trkstd")) seqPrefs.getBytes("trkstd", seqTrackStandard, sizeof(seqTrackStandard));
+  if (seqPrefs.isKey("trkvol")) seqPrefs.getBytes("trkvol", seqTrackInitVolume, sizeof(seqTrackInitVolume));
+  if (seqPrefs.isKey("trkpan")) seqPrefs.getBytes("trkpan", seqTrackInitPan, sizeof(seqTrackInitPan));
+  if (seqPrefs.isKey("trkrev")) seqPrefs.getBytes("trkrev", seqTrackInitReverb, sizeof(seqTrackInitReverb));
+  if (seqPrefs.isKey("trkcho")) seqPrefs.getBytes("trkcho", seqTrackInitChorus, sizeof(seqTrackInitChorus));
+  if (seqPrefs.isKey("syxinit")) seqPrefs.getBytes("syxinit", seqSysExInit, sizeof(seqSysExInit));
   recalcStepInterval();
   seqPrefs.end();
+
+  int activeSteps = 0;
+  for (int p = 0; p < SEQ_PATTERNS; p++) {
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+      for (int s = 0; s < SEQ_STEPS; s++) {
+        if (seqPatterns[p][t][s] & 0x80) activeSteps++;
+      }
+    }
+  }
+  Serial.printf("[SEQ] loadFromNVS: loaded %d active steps total, BPM=%d, songLen=%d\n",
+                activeSteps, bpm, (int)songLen);
 }
 
 // ---------------------------------------------------------------------------

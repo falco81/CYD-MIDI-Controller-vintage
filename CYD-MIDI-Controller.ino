@@ -14,10 +14,10 @@
 #include <SPI.h>
 #include <XPT2046_Touchscreen.h>
 #include <TFT_eSPI.h>
-#include <BLEDevice.h>
-#include <BLEUtils.h>
-#include <BLEServer.h>
-#include <BLE2902.h>
+// NimBLE-Arduino: lighter, faster, no Bluedroid memory leaks. Required
+// library: install "NimBLE-Arduino" by h2zero from Library Manager
+// (version 1.4.3 or later recommended for ESP32 Arduino core 3.x).
+#include <NimBLEDevice.h>
 
 #include "common_definitions.h"
 
@@ -56,10 +56,10 @@ SPIClass mySpi = SPIClass(VSPI);
 XPT2046_Touchscreen ts(XPT2046_CS, XPT2046_IRQ);
 TFT_eSPI tft = TFT_eSPI();
 
-// BLE MIDI globals
-BLECharacteristic *pCharacteristic;
-BLEServer        *pBleServer = nullptr;
-BLEAdvertising   *pBleAdvertising = nullptr;
+// BLE MIDI globals (NimBLE)
+NimBLECharacteristic *pCharacteristic;
+NimBLEServer         *pBleServer = nullptr;
+NimBLEAdvertising    *pBleAdvertising = nullptr;
 bool deviceConnected = false;
 uint16_t bleMtu = 23;        // negotiated later
 String bleDeviceName = "CYD MIDI";
@@ -114,22 +114,30 @@ AppIcon apps[] = {
 };
 int numApps = 12;
 
-// ----------------------- BLE callbacks --------------------------------------
-class MIDIServerCallbacks: public BLEServerCallbacks {
-  void onConnect(BLEServer* pServer) override {
+// ----------------------- BLE callbacks (NimBLE) -----------------------------
+class MIDIServerCallbacks: public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo) override {
     deviceConnected = true;
     if (currentMode == MENU) drawMenu();
   }
-  void onDisconnect(BLEServer* pServer) override {
+  void onDisconnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo, int reason) override {
     deviceConnected = false;
     if (currentMode == MENU) drawMenu();
-    BLEDevice::startAdvertising();
+    NimBLEDevice::startAdvertising();
+  }
+  void onMTUChange(uint16_t MTU, NimBLEConnInfo& connInfo) override {
+    bleMtu = MTU;
   }
 };
 
 // ----------------------- setup ----------------------------------------------
 void setup() {
   Serial.begin(115200);
+  // Increase Serial TX buffer (default 256 B). BT scan callbacks on core 0
+  // can produce ~50 Serial.printf lines in quick succession during a scan;
+  // a small TX buffer would block the BT host task while waiting for the
+  // UART, which in turn blocks WiFi packet processing on the same core.
+  Serial.setTxBufferSize(2048);
 
   // Touch
   mySpi.begin(XPT2046_CLK, XPT2046_MISO, XPT2046_MOSI, XPT2046_CS);
@@ -167,46 +175,39 @@ void setup() {
   if (bleDeviceName.length() == 0) bleDeviceName = "CYD MIDI";
   if (bleTxPower < -12 || bleTxPower > 9) bleTxPower = 9;
 
-  dualPrint.printf("[BLE] Initializing as '%s' (TX %d dBm)...\n",
+  dualPrint.printf("[BLE] Initializing NimBLE as '%s' (TX %d dBm)...\n",
                    bleDeviceName.c_str(), bleTxPower);
-  BLEDevice::init(bleDeviceName.c_str());
+  NimBLEDevice::init(bleDeviceName.c_str());
 
-  // Set TX power (mapped to ESP_PWR_LVL_*)
-  // -12 -> N12, -9 -> N9, -6 -> N6, -3 -> N3, 0 -> N0, +3 -> P3, +6 -> P6, +9 -> P9
-  esp_power_level_t pwr = ESP_PWR_LVL_P9;
-  if      (bleTxPower <= -12) pwr = ESP_PWR_LVL_N12;
-  else if (bleTxPower <=  -9) pwr = ESP_PWR_LVL_N9;
-  else if (bleTxPower <=  -6) pwr = ESP_PWR_LVL_N6;
-  else if (bleTxPower <=  -3) pwr = ESP_PWR_LVL_N3;
-  else if (bleTxPower <=   0) pwr = ESP_PWR_LVL_N0;
-  else if (bleTxPower <=   3) pwr = ESP_PWR_LVL_P3;
-  else if (bleTxPower <=   6) pwr = ESP_PWR_LVL_P6;
-  else                         pwr = ESP_PWR_LVL_P9;
-  BLEDevice::setPower(pwr, ESP_BLE_PWR_TYPE_DEFAULT);
-  BLEDevice::setPower(pwr, ESP_BLE_PWR_TYPE_ADV);
+  // NimBLE TX power: takes int8_t in dBm directly (range -12..+9 valid for ESP32)
+  // Sets power for all roles (advertising, scan, connection) in one call.
+  NimBLEDevice::setPower(bleTxPower);
 
-  pBleServer = BLEDevice::createServer();
+  // NimBLE: increase MTU upfront to allow larger MIDI/SysEx packets
+  NimBLEDevice::setMTU(517);
+
+  pBleServer = NimBLEDevice::createServer();
   pBleServer->setCallbacks(new MIDIServerCallbacks());
 
-  BLEService *service = pBleServer->createService(BLEUUID(SERVICE_UUID));
+  NimBLEService *service = pBleServer->createService(SERVICE_UUID);
   pCharacteristic = service->createCharacteristic(
-    BLEUUID(CHARACTERISTIC_UUID),
-    BLECharacteristic::PROPERTY_READ |
-    BLECharacteristic::PROPERTY_WRITE |
-    BLECharacteristic::PROPERTY_WRITE_NR |
-    BLECharacteristic::PROPERTY_NOTIFY);
-  pCharacteristic->addDescriptor(new BLE2902());
+    CHARACTERISTIC_UUID,
+    NIMBLE_PROPERTY::READ |
+    NIMBLE_PROPERTY::WRITE |
+    NIMBLE_PROPERTY::WRITE_NR |
+    NIMBLE_PROPERTY::NOTIFY);
+  // NimBLE auto-creates 0x2902 CCCD descriptor for NOTIFY characteristics,
+  // no need to add BLE2902 manually like we did with Bluedroid.
   service->start();
 
-  pBleAdvertising = pBleServer->getAdvertising();
+  pBleAdvertising = NimBLEDevice::getAdvertising();
   pBleAdvertising->addServiceUUID(service->getUUID());
-  BLEAdvertisementData adData;
-  adData.setName(bleDeviceName.c_str());
-  adData.setCompleteServices(BLEUUID(SERVICE_UUID));
-  pBleAdvertising->setAdvertisementData(adData);
-  pBleAdvertising->setScanResponse(true);
-  pBleAdvertising->setMinPreferred(0x06);
-  pBleAdvertising->setMaxPreferred(0x12);
+  pBleAdvertising->setName(bleDeviceName.c_str());
+  // Min/max advertising interval in 0.625 ms units. 0x20 (~20 ms) min,
+  // 0x40 (~40 ms) max. Faster advertising = quicker discovery, more power.
+  pBleAdvertising->setMinInterval(0x20);
+  pBleAdvertising->setMaxInterval(0x40);
+  pBleAdvertising->enableScanResponse(true);
   pBleAdvertising->start();
   bleAdvActive = true;
   dualPrint.printf("[BLE] Advertising as '%s'\n", bleDeviceName.c_str());
@@ -252,24 +253,82 @@ void setup() {
 // FreeRTOS scheduling is handled implicitly by yield() and by any blocking
 // I/O calls inside the modes themselves.
 void loop() {
+  // PRIORITY 1: pump sequencer engine FIRST, before any potentially-blocking
+  // operation (web request handling, BLE polling). This minimizes timing
+  // drift caused by long main loop iterations.
+  if (sequencerPlaying) {
+    if (seqPlaybackMode == SEQ_MODE_MIDI_PLAYER) midiPlayerLoop();
+    else handleSequencerMode();
+  }
+
+  // Heap watchdog: if free heap drops below safe threshold, reboot cleanly
+  // Heap watchdog: reboot if free heap drops below safety threshold. ESP32
+  // BSS+stacks already eat most of the 320 KB SRAM, leaving ~30 KB heap at
+  // boot. BLE GATT connection adds ~5-8 KB; if we drop below 5 KB, even a
+  // small malloc may fail and crash unpredictably mid-operation.
+  // WiFi watchdog: also catches the case where TCP stack got stuck during
+  // a long blocking BLE call - we restart the web server if it's not
+  // responding to clients.
+  static uint32_t lastHeapCheck = 0;
+  if (millis() - lastHeapCheck > 5000) {
+    lastHeapCheck = millis();
+    uint32_t h = ESP.getFreeHeap();
+    if (h < 5000) {
+      Serial.printf("[FATAL] Heap critically low (%u B). Rebooting cleanly.\n", h);
+      delay(100);
+      ESP.restart();
+    }
+    // WiFi sanity: reconnect if dropped (passive watchdog backup to driver auto-reconnect)
+    if (WiFi.status() != WL_CONNECTED) {
+      static uint32_t wifiDownSince = 0;
+      if (wifiDownSince == 0) wifiDownSince = millis();
+      else if (millis() - wifiDownSince > 30000) {
+        Serial.println(F("[WIFI] Down for 30s, forcing reconnect..."));
+        WiFi.disconnect();
+        delay(100);
+        WiFi.reconnect();
+        wifiDownSince = millis();
+      }
+    }
+  }
+
   updateTouch();
 
-  // Pump the web server multiple times per loop iteration to keep TCP
-  // sockets healthy even when other code in the loop is slow.
+  // Re-pump sequencer between potentially-blocking operations
+  if (sequencerPlaying) {
+    if (seqPlaybackMode == SEQ_MODE_MIDI_PLAYER) midiPlayerLoop();
+    else handleSequencerMode();
+  }
+
   webLoop();
 
-  diagSerialPoll();       // Serial console: type 'help' over USB
-  diagWifiAutoWebHook();  // Auto-start/stop web server on WiFi state change
-  bleCentralPoll();       // BLE central mode (scan/connect to remote BLE MIDI)
+  // Re-pump again - webLoop may have processed a long request
+  if (sequencerPlaying) {
+    if (seqPlaybackMode == SEQ_MODE_MIDI_PLAYER) midiPlayerLoop();
+    else handleSequencerMode();
+  }
 
-  webLoop();  // again - costs nothing if no client is pending
+  diagSerialPoll();
+  diagWifiAutoWebHook();
+  bleCentralPoll();
+
+  // Re-pump after BLE poll
+  if (sequencerPlaying) {
+    if (seqPlaybackMode == SEQ_MODE_MIDI_PLAYER) midiPlayerLoop();
+    else handleSequencerMode();
+  }
 
   // Headless mode: BLE/web/CLI/sequencer keep running, but no touch UI
   if (!displayEnabled) {
-    if (currentMode == SEQUENCER) handleSequencerMode();
     uiDirty = false;
     webLoop();
-    yield();    // let WiFi/BT tasks run
+    if (sequencerPlaying) {
+      if (seqPlaybackMode == SEQ_MODE_MIDI_PLAYER) midiPlayerLoop();
+      else handleSequencerMode();
+      delay(1);
+    } else {
+      delay(2);
+    }
     return;
   }
 
@@ -283,7 +342,7 @@ void loop() {
       case WIFI_CONFIG:      drawWifiSetupMode();       break;
       default: break;
     }
-    webLoop();   // after big redraw, immediately drain pending requests
+    webLoop();
   }
 
   switch (currentMode) {
@@ -291,7 +350,7 @@ void loop() {
       if (touch.justPressed) handleMenuTouch();
       break;
     case KEYBOARD:         handleKeyboardMode();        break;
-    case SEQUENCER:        handleSequencerMode();       break;
+    case SEQUENCER:                                     break;  // engine ticked above
     case BOUNCING_BALL:    handleBouncingBallMode();    break;
     case PHYSICS_DROP:     handlePhysicsDropMode();     break;
     case RANDOM_GENERATOR: handleRandomGeneratorMode(); break;
@@ -304,8 +363,16 @@ void loop() {
     case WIFI_CONFIG:      handleWifiSetupMode();       break;
   }
 
-  webLoop();   // final drain before next iteration
-  yield();     // explicit yield - lets WiFi/BT tasks run
+  webLoop();
+
+  // Final sequencer pump before delay
+  if (sequencerPlaying) {
+    if (seqPlaybackMode == SEQ_MODE_MIDI_PLAYER) midiPlayerLoop();
+    else handleSequencerMode();
+    delay(1);   // tighter timing during playback
+  } else {
+    delay(2);
+  }
 }
 
 // ----------------------- menu ------------------------------------------------

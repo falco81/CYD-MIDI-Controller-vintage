@@ -4,7 +4,7 @@
 #include "common_definitions.h"
 #include <WiFi.h>
 #include <Preferences.h>
-#include <BLEDevice.h>
+#include <NimBLEDevice.h>
 #include "module_presets.h"
 
 // ---------------------------------------------------------------------------
@@ -23,8 +23,12 @@
 // same stream as the USB serial monitor.
 // ---------------------------------------------------------------------------
 
-// Ring buffer for the web log (~16 kB, plenty for boot output + commands)
-#define WEB_LOG_SIZE 16384
+// Ring buffer for the web log. Reduced from 16 KB to 2 KB to leave more
+// Ring buffer for web log. printHelp() outputs ~7 KB so we size the buffer
+// at 10 KB so help + recent CLI output fits without wrap. Wrap during a
+// large output causes garbled text in the Console tab as the reader sees
+// half of the new content overlaid onto the old buffer tail.
+#define WEB_LOG_SIZE 10240
 char     webLogBuf[WEB_LOG_SIZE];
 uint32_t webLogHead = 0;     // monotonic write index
 uint32_t webLogSeq  = 0;     // line counter for client-side polling
@@ -36,11 +40,13 @@ inline void webLog(const char* msg) {
   uint32_t ms = millis();
   snprintf(tmp, sizeof(tmp), "[%lu.%03lu] %s\n", ms / 1000, ms % 1000, msg);
   size_t len = strlen(tmp);
+  noInterrupts();
   for (size_t i = 0; i < len; i++) {
     webLogBuf[webLogHead % WEB_LOG_SIZE] = tmp[i];
     webLogHead++;
   }
   webLogSeq++;
+  interrupts();
 }
 
 // Print class that mirrors output to both Serial and the web log buffer.
@@ -51,15 +57,17 @@ public:
     Serial.write(c);
     if (c == '\n') {
       _line[_pos] = '\0';
-      char tmp[300];
+      char tmp[600];   // room for prefix + 512-char line
       uint32_t ms = millis();
       snprintf(tmp, sizeof(tmp), "[%lu.%03lu] %s\n", ms / 1000, ms % 1000, _line);
       size_t len = strlen(tmp);
+      noInterrupts();
       for (size_t i = 0; i < len; i++) {
         webLogBuf[webLogHead % WEB_LOG_SIZE] = tmp[i];
         webLogHead++;
       }
       webLogSeq++;
+      interrupts();
       _pos = 0;
     } else if (c != '\r') {
       if (_pos < (int)sizeof(_line) - 1) _line[_pos++] = (char)c;
@@ -71,7 +79,7 @@ public:
     return size;
   }
 private:
-  char _line[256] = {};
+  char _line[512] = {};   // long help-table lines need this
   int  _pos = 0;
 };
 DualPrint dualPrint;
@@ -356,6 +364,11 @@ void printHelp() {
   dualPrint.println(F("  set track <1-8> banklsb <-1..127>  Bank Select LSB (-1 = off)"));
   dualPrint.println(F("  set track <1-8> program <-1..127>  Program Change (-1 = off)"));
   dualPrint.println(F("  set track <1-8> mute on|off    Mute the track"));
+  dualPrint.println(F("  set track <1-8> standard <std> MIDI standard: gm|gm2|xg|gs|mt32|none"));
+  dualPrint.println(F("  set track <1-8> volume <-1..127>  Init Volume CC#7 (-1 = off)"));
+  dualPrint.println(F("  set track <1-8> pan <-1..127>     Init Pan CC#10 (-1 = off)"));
+  dualPrint.println(F("  set track <1-8> reverb <-1..127>  Init Reverb CC#91 (-1 = off)"));
+  dualPrint.println(F("  set track <1-8> chorus <-1..127>  Init Chorus CC#93 (-1 = off)"));
   dualPrint.println(F("  +------------------------------------------------+"));
   dualPrint.println(F(""));
   dualPrint.println(F("  +- Step editor ----------------------------------+"));
@@ -570,26 +583,56 @@ static void cmdSetTrack(String args) {
     t.muted = parseOnOff(val);
     dualPrint.printf("[OK] Track %d muted = %s\n", i + 1, t.muted ? "ON" : "OFF");
   }
+  else if (key.equalsIgnoreCase("standard") || key.equalsIgnoreCase("std")) {
+    String v = val; v.toLowerCase();
+    uint8_t s = MSTD_NONE;
+    if      (v == "gm")    s = MSTD_GM;
+    else if (v == "gm2")   s = MSTD_GM2;
+    else if (v == "xg")    s = MSTD_XG;
+    else if (v == "gs")    s = MSTD_GS;
+    else if (v == "mt32" || v == "mt-32") s = MSTD_MT32;
+    else if (v == "none" || v == "off")   s = MSTD_NONE;
+    else { dualPrint.println(F("[ERR] standard: gm|gm2|xg|gs|mt32|none")); return; }
+    seqTrackStandard[i] = s;
+    dualPrint.printf("[OK] Track %d standard = %s\n", i + 1, v.c_str());
+  }
+  else if (key.equalsIgnoreCase("volume") || key.equalsIgnoreCase("vol")) {
+    int v = val.toInt();
+    if (v < -1 || v > 127) { dualPrint.println(F("[ERR] Volume -1..127.")); return; }
+    seqTrackInitVolume[i] = (v < 0) ? 0xFF : v;
+    dualPrint.printf("[OK] Track %d init volume = %s\n", i + 1, v < 0 ? "(off)" : String(v).c_str());
+  }
+  else if (key.equalsIgnoreCase("pan")) {
+    int v = val.toInt();
+    if (v < -1 || v > 127) { dualPrint.println(F("[ERR] Pan -1..127.")); return; }
+    seqTrackInitPan[i] = (v < 0) ? 0xFF : v;
+    dualPrint.printf("[OK] Track %d init pan = %s\n", i + 1, v < 0 ? "(off)" : String(v).c_str());
+  }
+  else if (key.equalsIgnoreCase("reverb")) {
+    int v = val.toInt();
+    if (v < -1 || v > 127) { dualPrint.println(F("[ERR] Reverb -1..127.")); return; }
+    seqTrackInitReverb[i] = (v < 0) ? 0xFF : v;
+    dualPrint.printf("[OK] Track %d init reverb = %s\n", i + 1, v < 0 ? "(off)" : String(v).c_str());
+  }
+  else if (key.equalsIgnoreCase("chorus")) {
+    int v = val.toInt();
+    if (v < -1 || v > 127) { dualPrint.println(F("[ERR] Chorus -1..127.")); return; }
+    seqTrackInitChorus[i] = (v < 0) ? 0xFF : v;
+    dualPrint.printf("[OK] Track %d init chorus = %s\n", i + 1, v < 0 ? "(off)" : String(v).c_str());
+  }
   else {
     dualPrint.printf("[ERR] Unknown track key '%s'. See 'help'.\n", key.c_str());
   }
 }
 
 // ---------------------------------------------------------------------------
-// BLE helpers
+// BLE helpers (NimBLE)
 // ---------------------------------------------------------------------------
 static void bleApplyTxPower(int dbm) {
-  esp_power_level_t pwr = ESP_PWR_LVL_P9;
-  if      (dbm <= -12) pwr = ESP_PWR_LVL_N12;
-  else if (dbm <=  -9) pwr = ESP_PWR_LVL_N9;
-  else if (dbm <=  -6) pwr = ESP_PWR_LVL_N6;
-  else if (dbm <=  -3) pwr = ESP_PWR_LVL_N3;
-  else if (dbm <=   0) pwr = ESP_PWR_LVL_N0;
-  else if (dbm <=   3) pwr = ESP_PWR_LVL_P3;
-  else if (dbm <=   6) pwr = ESP_PWR_LVL_P6;
-  else                  pwr = ESP_PWR_LVL_P9;
-  BLEDevice::setPower(pwr, ESP_BLE_PWR_TYPE_DEFAULT);
-  BLEDevice::setPower(pwr, ESP_BLE_PWR_TYPE_ADV);
+  // NimBLE: setPower takes int8_t in dBm directly, range -12..+9.
+  if (dbm < -12) dbm = -12;
+  if (dbm >   9) dbm =   9;
+  NimBLEDevice::setPower(dbm);
 }
 
 static void bleSaveConfig() {
@@ -613,17 +656,14 @@ static void bleStartAdv() {
     bleAdvActive = true;
   }
 }
-// Restart advertising with current bleDeviceName -- caller may also reboot
+// Restart advertising with current bleDeviceName
 static void bleRestartAdv() {
   if (!pBleAdvertising) return;
   pBleAdvertising->stop();
   delay(50);
-  // BLE name applied at the device level requires re-init, but advertisement
-  // packet name can be updated without reboot:
-  BLEAdvertisementData adData;
-  adData.setName(bleDeviceName.c_str());
-  adData.setCompleteServices(BLEUUID(SERVICE_UUID));
-  pBleAdvertising->setAdvertisementData(adData);
+  // NimBLE: setName takes std::string/const char*, applies to advertising.
+  // Note: device name set at NimBLEDevice::init() is also still active.
+  pBleAdvertising->setName(bleDeviceName.c_str());
   pBleAdvertising->start();
   bleAdvActive = true;
 }
@@ -1087,9 +1127,9 @@ static void _processCommandImpl(String& line) {
     }
     if (w == "disconnect") {
       if (pBleServer && deviceConnected) {
-        // Iterate all connected peers and drop them
-        std::map<uint16_t, conn_status_t> peers = pBleServer->getPeerDevices(true);
-        for (auto& kv : peers) pBleServer->disconnect(kv.first);
+        // NimBLE: getPeerDevices() returns std::vector<uint16_t> of conn handles
+        std::vector<uint16_t> peers = pBleServer->getPeerDevices();
+        for (uint16_t handle : peers) pBleServer->disconnect(handle);
         dualPrint.println(F("[OK] BLE peer disconnected."));
       } else {
         dualPrint.println(F("[BLE] No peer connected."));
@@ -1097,16 +1137,9 @@ static void _processCommandImpl(String& line) {
       return;
     }
     if (w == "unbond") {
-      // Wipe all bonded BLE peers - WIDI Thru6 BT will need to re-pair
-      int n = esp_ble_get_bond_device_num();
-      if (n > 0) {
-        esp_ble_bond_dev_t* list = (esp_ble_bond_dev_t*)malloc(sizeof(esp_ble_bond_dev_t) * n);
-        if (list) {
-          esp_ble_get_bond_device_list(&n, list);
-          for (int i = 0; i < n; i++) esp_ble_remove_bond_device(list[i].bd_addr);
-          free(list);
-        }
-      }
+      // NimBLE: deleteAllBonds() removes all bonded peers atomically
+      int n = NimBLEDevice::getNumBonds();
+      NimBLEDevice::deleteAllBonds();
       dualPrint.printf("[OK] Removed %d bonded BLE peer(s).\n", n);
       return;
     }
@@ -1116,18 +1149,52 @@ static void _processCommandImpl(String& line) {
       return;
     }
     if (w == "scan") {
-      // Manual one-shot scan even if mode == peripheral
       bleCentralStartScan(8);
+      dualPrint.println(F("[INFO] Scan started. Use 'ble list' after few seconds."));
+      return;
+    }
+    if (w == "list") {
+      dualPrint.printf("BLE scan results (%d device(s)):\n", bleScanCount);
+      for (int i = 0; i < bleScanCount; i++) {
+        dualPrint.printf("  [%d] %s  '%s'  RSSI=%d\n",
+                         i + 1,
+                         bleScanResults[i].mac.c_str(),
+                         bleScanResults[i].name.c_str(),
+                         bleScanResults[i].rssi);
+      }
+      if (bleSavedMac.length()) {
+        dualPrint.printf("Saved MAC: %s\n", bleSavedMac.c_str());
+      }
       return;
     }
     if (w == "connect") {
-      // Defer to next loop iteration - never block CLI parser/web request
-      bleCentralRequestConnect();
-      if (g_haveTarget) {
-        dualPrint.println(F("[INFO] Connect queued. Watch Serial for [BLEC] messages."));
+      // Optional argument: MAC address or scan-result index
+      String arg = popToken(l);
+      String mac;
+      if (arg.length() == 0) {
+        mac = bleSavedMac;
+        if (mac.length() == 0) {
+          dualPrint.println(F("[ERR] No saved MAC. Usage: ble connect <MAC|index>"));
+          dualPrint.println(F("       or: ble connect              (uses saved MAC)"));
+          return;
+        }
+      } else if (arg.indexOf(':') >= 0) {
+        mac = arg;  // looks like MAC
       } else {
-        dualPrint.println(F("[INFO] No target known yet, scan will run first..."));
+        // numeric index into scan results
+        int idx = arg.toInt() - 1;
+        if (idx < 0 || idx >= bleScanCount) {
+          dualPrint.printf("[ERR] Index %d out of range (1..%d).\n", idx + 1, bleScanCount);
+          return;
+        }
+        mac = bleScanResults[idx].mac;
       }
+      bleCentralRequestConnect(mac);
+      dualPrint.printf("[INFO] Connect queued for %s.\n", mac.c_str());
+      return;
+    }
+    if (w == "forget") {
+      bleCentralForget();
       return;
     }
     if (w == "central") {
@@ -1135,16 +1202,14 @@ static void _processCommandImpl(String& line) {
       if (v == "status") {
         dualPrint.printf("[BLEC] Mode         : %s\n", bleModeName());
         dualPrint.printf("[BLEC] Central state: %s\n", bleCentralStateName());
-        dualPrint.printf("[BLEC] Target name  : %s\n", bleTargetName.length() ? bleTargetName.c_str() : "(any BLE MIDI)");
-        if (g_haveTarget) {
-          dualPrint.printf("[BLEC] Last target  : %s\n", g_targetAddr.toString().c_str());
-        }
+        dualPrint.printf("[BLEC] Saved MAC    : %s\n", bleSavedMac.length() ? bleSavedMac.c_str() : "(none)");
+        dualPrint.printf("[BLEC] Scan results : %d\n", bleScanCount);
         return;
       }
       dualPrint.println(F("[ERR] Usage: ble central status"));
       return;
     }
-    dualPrint.println(F("[ERR] Usage: ble {status|adv on|off|disconnect|unbond|restart|scan|connect|central status}"));
+    dualPrint.println(F("[ERR] Usage: ble {status|adv on|off|disconnect|unbond|restart|scan|list|connect [MAC|index]|forget|central status}"));
     return;
   }
 
@@ -1338,10 +1403,12 @@ void diagBootDump() {
   dualPrint.printf("[BOOT] Free heap at boot: %lu B\n", (unsigned long)ESP.getFreeHeap());
   dualPrint.println(F(""));
 
-  // Dump NVS and runtime state
+  // Dump NVS and runtime state. We don't print the full help text here
+  // because together with config it overflows the 8 KB log ring buffer
+  // and causes wrap-around garbling in the web Log tab. Type 'help' in
+  // Serial or use the Console tab quick-button to see commands list.
   printConfig();
   dualPrint.println(F(""));
-  printHelp();
   dualPrint.println(F("[READY] Type 'help' on serial or use the web Console tab."));
 }
 
@@ -1365,15 +1432,17 @@ void diagSerialPoll() {
 // Watches WiFi state transitions and starts/stops the web server accordingly.
 // Call from loop() — debounced internally so it only fires on transitions.
 // This is what makes `wifi connect` from CLI actually bring up http://<ip>/ .
+//
+// Note: WiFi reconnect itself is handled by the ESP32 driver task via
+// WiFi.setAutoReconnect(true) set in wifiTryAutoConnect(). We don't
+// duplicate that with a manual loop because two reconnect agents racing
+// (driver task + our 30s loop) was causing TCP flapping.
 void diagWifiAutoWebHook() {
   static bool wasConnected = false;
-  static unsigned long lastConnectAt = 0;
   bool nowConnected = (WiFi.status() == WL_CONNECTED);
 
   if (nowConnected && !wasConnected) {
     // Just connected
-    lastConnectAt = millis();
-    // Re-assert no-sleep on every reconnect (some core versions reset it)
     WiFi.setSleep(false);
     dualPrint.printf("[WiFi] Connected. IP: %s  RSSI: %d dBm\n",
                      WiFi.localIP().toString().c_str(), WiFi.RSSI());
@@ -1383,11 +1452,15 @@ void diagWifiAutoWebHook() {
                        WiFi.localIP().toString().c_str());
     }
   } else if (!nowConnected && wasConnected) {
-    // Just disconnected
-    dualPrint.println(F("[WiFi] Disconnected."));
-    if (webRunning) {
+    dualPrint.println(F("[WiFi] Disconnected. Driver will auto-reconnect."));
+    // Don't tear down the web server on every flap - it churns memory.
+    // Only stop it after sustained disconnection (>30 s).
+    static unsigned long disconnectedSince = 0;
+    if (disconnectedSince == 0) disconnectedSince = millis();
+    if (webRunning && millis() - disconnectedSince > 30000) {
       webStop();
-      dualPrint.println(F("[WEB] Server stopped."));
+      dualPrint.println(F("[WEB] Server stopped (sustained WiFi loss)."));
+      disconnectedSince = 0;
     }
   }
   wasConnected = nowConnected;
